@@ -1021,7 +1021,10 @@ ipcMain.on('note:close', (event, id) => {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('notes:open-changed', id, false);
 });
 
-ipcMain.on('note:delete', (_event, id) => {
+ipcMain.on('note:delete', (event, id) => {
+  const win = noteWindows.get(id);
+  const fromOwner = win && !win.isDestroyed() && event.sender === win.webContents;
+  if (event.sender !== mainWindow?.webContents && !fromOwner) return;
   if (!noteById(id)) return;
   notesSync = { ...notesSync, notes: notesSync.notes.filter((note) => note.id !== id) };
   destroyNoteWindow(id);
