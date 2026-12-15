@@ -1,10 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Cloud, CloudDownload, CloudUpload, RefreshCw, ShieldCheck, Unplug } from 'lucide-react';
-import type { AppState, NutstoreRemoteSummary, NutstoreSyncResult, NutstoreSyncStatus } from '../types';
+import type { AppState, NutstoreConfigResult, NutstoreRemoteSummary, NutstoreSyncResult, NutstoreSyncStatus } from '../types';
 
 interface SyncSettingsProps {
   appState: AppState;
-  onApplyRemote: (state: unknown) => void;
+  onApplyRemote: (result: NutstoreSyncResult, expected: AppState) => Promise<NutstoreSyncResult>;
+  status: NutstoreSyncStatus | null;
+  onStatusChange: (status: NutstoreSyncStatus) => void;
+  conflict: NutstoreRemoteSummary | null;
+  onConflictChange: (summary: NutstoreRemoteSummary | null) => void;
 }
 
 function formatTime(value: string | null): string {
@@ -14,39 +18,23 @@ function formatTime(value: string | null): string {
   return date.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
-export function SyncSettings({ appState, onApplyRemote }: SyncSettingsProps) {
+export function SyncSettings({ appState, onApplyRemote, status, onStatusChange, conflict, onConflictChange }: SyncSettingsProps) {
   const desktop = window.desktop;
-  const [status, setStatus] = useState<NutstoreSyncStatus | null>(null);
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(status?.email ?? '');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [failed, setFailed] = useState(false);
-  const [conflict, setConflict] = useState<NutstoreRemoteSummary | null>(null);
-
-  useEffect(() => {
-    if (!desktop) return;
-    let active = true;
-    desktop.syncGetStatus().then((next) => {
-      if (!active) return;
-      setStatus(next);
-      setEmail(next.email);
-    }).catch(() => {
-      if (active) setMessage('无法读取同步设置');
-    });
-    return () => { active = false; };
-  }, [desktop]);
 
   function showResult(result: NutstoreSyncResult) {
-    setStatus(result.status);
+    onStatusChange(result.status);
     setMessage(result.message);
     setFailed(!result.ok && result.action !== 'conflict');
     if (result.action === 'conflict') {
-      setConflict(result.remote ?? { savedAt: null, taskCount: 0, noteCount: 0 });
+      onConflictChange(result.remote ?? { savedAt: null, taskCount: 0, noteCount: 0 });
       return;
     }
-    setConflict(null);
-    if (result.action === 'pulled' && result.state) onApplyRemote(result.state);
+    if (result.ok) onConflictChange(null);
   }
 
   async function runSync(options: { manual?: boolean; strategy?: 'local' | 'remote' } = { manual: true }) {
@@ -55,7 +43,7 @@ export function SyncSettings({ appState, onApplyRemote }: SyncSettingsProps) {
     setMessage(options.strategy === 'local' ? '正在上传本机数据…' : options.strategy === 'remote' ? '正在下载云端数据…' : '正在同步…');
     setFailed(false);
     try {
-      showResult(await desktop.syncNow(appState, options));
+      showResult(await onApplyRemote(await desktop.syncNow(appState, options), appState));
     } catch {
       setMessage('同步失败，请稍后重试');
       setFailed(true);
@@ -71,14 +59,14 @@ export function SyncSettings({ appState, onApplyRemote }: SyncSettingsProps) {
     setMessage('正在验证账号…');
     try {
       const result = await desktop.syncConnect({ email: email.trim(), appPassword: password, autoSync: true });
-      setStatus(result.status);
+      onStatusChange(result.status);
       setMessage(result.message);
       if (!result.ok) {
         setFailed(true);
         return;
       }
       setPassword('');
-      showResult(await desktop.syncNow(appState, { manual: true }));
+      showResult(await onApplyRemote(await desktop.syncNow(appState, { manual: true }), appState));
     } catch {
       setMessage('连接失败，请稍后重试');
       setFailed(true);
@@ -87,12 +75,19 @@ export function SyncSettings({ appState, onApplyRemote }: SyncSettingsProps) {
     }
   }
 
-  async function toggleAutoSync(enabled: boolean) {
-    if (!desktop) return;
-    const result = await desktop.syncSetAutoSync(enabled);
-    setStatus(result.status);
-    setMessage(result.message);
-    setFailed(!result.ok);
+  async function savePreference(request: Promise<NutstoreConfigResult>) {
+    setBusy(true);
+    try {
+      const result = await request;
+      onStatusChange(result.status);
+      setMessage(result.message);
+      setFailed(!result.ok);
+    } catch {
+      setMessage('无法保存同步设置');
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function disconnect() {
@@ -101,10 +96,11 @@ export function SyncSettings({ appState, onApplyRemote }: SyncSettingsProps) {
     setBusy(true);
     try {
       const result = await desktop.syncDisconnect();
-      setStatus(result.status);
+      onStatusChange(result.status);
       setMessage(result.message);
-      setFailed(false);
-      setConflict(null);
+      setFailed(!result.ok);
+      if (!result.ok) return;
+      onConflictChange(null);
       setPassword('');
     } finally {
       setBusy(false);
@@ -120,12 +116,10 @@ export function SyncSettings({ appState, onApplyRemote }: SyncSettingsProps) {
     );
   }
 
-  const configured = Boolean(status?.configured);
-
   return <>
     <section className="setting-section">
       <h3>坚果云同步</h3>
-      {!configured && <div className="sync-form">
+      {!status?.configured && <div className="sync-form">
         <label className="sync-field">
           <span>坚果云账号</span>
           <input type="email" value={email} placeholder="name@example.com" autoComplete="username" disabled={busy} onChange={(event) => setEmail(event.target.value)} />
@@ -141,16 +135,22 @@ export function SyncSettings({ appState, onApplyRemote }: SyncSettingsProps) {
         {status && !status.encryptionAvailable && <p className="sync-feedback is-error">当前系统无法加密保存密码，已停止连接。</p>}
       </div>}
 
-      {configured && <>
+      {status?.configured && <>
         <div className="sync-account">
           <span className="sync-account-icon"><Cloud size={17} /></span>
           <div><strong>已连接坚果云</strong><span>{status?.email}</span></div>
           <button type="button" className="sync-text-button" disabled={busy} onClick={() => void disconnect()}><Unplug size={13} />断开</button>
         </div>
         <div className="setting-row">
-          <div><strong>自动同步</strong><p>本机数据修改后自动上传，并定期检查云端更新</p></div>
-          <button className={`switch ${status?.autoSync ? 'is-on' : ''}`} type="button" role="switch" aria-checked={Boolean(status?.autoSync)} aria-label="自动同步" disabled={busy} onClick={() => void toggleAutoSync(!status?.autoSync)}><span /></button>
+          <div><strong>自动同步</strong><p>本机数据修改后约 8 秒同步，并定期检查云端更新</p></div>
+          <button className={`switch ${status.autoSync ? 'is-on' : ''}`} type="button" role="switch" aria-checked={status.autoSync} aria-label="自动同步" disabled={busy} onClick={() => void savePreference(desktop.syncSetAutoSync(!status.autoSync))}><span /></button>
         </div>
+        <label className={`setting-row setting-select-row ${status.autoSync ? '' : 'is-disabled'}`}>
+          <div><strong>自动同步间隔</strong><p>设置这台电脑检查云端更新的频率</p></div>
+          <select aria-label="自动同步间隔" value={status.intervalMinutes} disabled={busy || !status.autoSync} onChange={(event) => void savePreference(desktop.syncSetInterval(Number(event.target.value)))}>
+            {status.intervalOptions.map((minutes) => <option key={minutes} value={minutes}>{minutes} 分钟</option>)}
+          </select>
+        </label>
         <div className="sync-status-line">
           <span>上次同步：{formatTime(status?.lastSyncAt ?? null)}</span>
           <span>云端文件：{status?.remoteLocation}</span>
@@ -175,8 +175,8 @@ export function SyncSettings({ appState, onApplyRemote }: SyncSettingsProps) {
     <section className="setting-section">
       <h3>安全与备份</h3>
       <ul className="sync-security">
-        <li><ShieldCheck size={14} />账号与应用密码用 Windows 系统加密（DPAPI）保存在本机，只在连接坚果云时使用，不会写入日历数据，也不会显示在界面上。</li>
-        <li>同步数据保存在你自己的坚果云 <code>{status?.remoteLocation ?? 'floating-agenda/floating-agenda.json'}</code>。</li>
+        <li><ShieldCheck size={14} />账号与应用密码用 Windows 系统加密（DPAPI）保存在本机。连接时通过 HTTPS 发给坚果云，应用密码不写入日历文件。</li>
+        <li>日程、便签和设置保留在本机。开启同步后，也会以 JSON 存放在你的坚果云 <code>{status?.remoteLocation ?? 'floating-agenda/floating-agenda.json'}</code>。</li>
         <li>覆盖前会把旧版本备份到本机 <code>sync-backups</code> 文件夹，最多保留 20 份。</li>
         <li>其他电脑安装浮屿后，输入同一个坚果云账号和应用密码即可获取云端日历。</li>
       </ul>

@@ -1,643 +1,231 @@
-const { app, BrowserWindow, globalShortcut, ipcMain, Menu, nativeImage, net, Notification, screen, session, Tray } = require('electron');
-const { spawn } = require('node:child_process');
+const { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, net, Notification, screen, session, Tray } = require('electron');
+const { registerScreenColorPicker } = require('./screen-color.cjs');
+const { maintainDesktopOrder, moveNoteWindow, repairDesktopInput, stopDesktopOrder } = require('./desktop-order.cjs');
+const { MIN_CALENDAR_WIDTH, MIN_CALENDAR_HEIGHT, calendarIsReachable, placeCalendar, resizeCalendar } = require('./calendar-bounds.cjs');
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
 const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 const nutstore = require('./nutstore.cjs');
+const { createUtilityWindows } = require('./utility-windows.cjs');
 
 let mainWindow = null;
 let tray = null;
 let currentFilter = 'all';
 let isQuitting = false;
 let latestSettings = {
+  desktopIconLayer: 'below',
   autoNumber: true,
   showWeekNumbers: true,
   showLunar: true,
   rolloverEnabled: true,
   autoStartEnabled: false,
   autoCheckUpdates: false,
-  desktopIconLayer: 'below',
   proxyEnabled: false,
   proxyServer: '',
   showHideShortcut: 'Control+Shift+Space',
+  quickCaptureShortcut: '',
   toggleContentShortcut: '',
-  toggleNotesShortcut: '',
+  toggleNotesShortcut: 'Control+Alt+B',
+  showNotesOnTaskbar: true,
   completeTaskShortcut: '',
 };
 let adjustment = null;
-let interactionHold = false;
 let integrationSignature = '';
-let focusHelper = null;
-let helperBuffer = '';
-let contextMenuOpen = false;
-const foregroundWaiters = new Map();
-const liftStates = new Map();
-const desktopLayer = { raised: null, summon: false, timer: null, ticks: 0, styleThrough: null, styleBleed: null };
+let stateWrites = Promise.resolve();
+let desktopOrderTimer = null;
+let displayChangeTimer = null;
+let calendarDisplayPreference = 'primary';
+let windowBoundsWrites = Promise.resolve();
+let calendarRequested = false;
+let noteToFocus = null;
 let notesSync = { notes: [], appearance: null };
 const noteWindows = new Map();
 const closingNoteIds = new Set();
 let noteBoundsCache = null;
+let noteBoundsWrites = Promise.resolve();
 let noteDrag = null;
 let notesSuppressed = false;
+let workspaceReady = false;
+const workspaceRequests = new Map();
 
 const NOTES_WIDTH = 296;
-const NOTES_MIN_HEIGHT = 120;
-const NOTES_MAX_HEIGHT = 620;
+const NOTES_MIN_WIDTH = 268;
+const NOTES_MIN_HEIGHT = 174;
+const NOTES_MAX_HEIGHT = 1000;
+const NOTES_MAX_WIDTH = 1000;
 const statePath = () => path.join(app.getPath('userData'), 'floating-agenda.json');
 const windowBoundsPath = () => path.join(app.getPath('userData'), 'window-bounds.json');
 const notesBoundsPath = () => path.join(app.getPath('userData'), 'notes-bounds.json');
 const iconPath = () => path.join(__dirname, '..', 'build', 'icon.png');
+const utilityWindows = createUtilityWindows(iconPath, persistWorkspaceItem, () => notesSync.notes.map((note, index) => ({
+  id: note.id, label: note.text.trim().split('\n')[0].slice(0, 45) || (note.images?.length ? '图片便签 ' : '空白便签 ') + (index + 1),
+})));
 
-function loadWindowBounds(workArea) {
+function deliverWorkspaceRequests() {
+  if (!workspaceReady || !mainWindow || mainWindow.isDestroyed()) return;
+  workspaceRequests.forEach(({ item }, requestId) => {
+    mainWindow.webContents.send('workspace:add', { requestId, item });
+  });
+}
+
+function persistWorkspaceItem(item) {
+  return new Promise((resolve, reject) => {
+    const requestId = randomUUID();
+    const timeout = setTimeout(() => finish(false), 12_000);
+    function finish(saved) {
+      clearTimeout(timeout);
+      workspaceRequests.delete(requestId);
+      if (saved) resolve();
+      else reject(new Error('保存失败，请稍后重试'));
+    }
+    workspaceRequests.set(requestId, { item, finish });
+    if (workspaceReady && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('workspace:add', { requestId, item });
+    }
+  });
+}
+
+function loadWindowBounds() {
   try {
     const saved = JSON.parse(fsSync.readFileSync(windowBoundsPath(), 'utf8'));
+    if (typeof saved.display === 'string' && /^-?\d+$/.test(saved.display)) calendarDisplayPreference = saved.display;
     const width = Math.round(Number(saved.width));
     const height = Math.round(Number(saved.height));
     const x = Math.round(Number(saved.x));
     const y = Math.round(Number(saved.y));
-    if (![width, height, x, y].every(Number.isFinite) || width < 760 || height < 520) return null;
-    const margin = 60;
-    const clampedX = Math.min(Math.max(x, workArea.x + margin - width + 120), workArea.x + workArea.width - 120);
-    const clampedY = Math.min(Math.max(y, workArea.y), workArea.y + workArea.height - margin);
-    return { x: clampedX, y: clampedY, width, height };
+    if (![width, height, x, y].every(Number.isFinite) || width <= 0 || height <= 0) return null;
+    return { x, y, width, height };
   } catch {
     return null;
   }
 }
 
+function preferredCalendarDisplay() {
+  return screen.getAllDisplays().find(display => String(display.id) === calendarDisplayPreference) ?? screen.getPrimaryDisplay();
+}
+
+function calendarDisplayStatus() {
+  const primary = screen.getPrimaryDisplay();
+  const displays = screen.getAllDisplays();
+  return {
+    selected: calendarDisplayPreference,
+    usingFallback: calendarDisplayPreference !== 'primary' && !displays.some(display => String(display.id) === calendarDisplayPreference),
+    options: displays.map((display, index) => {
+      const name = display.label || `显示器 ${index + 1}`;
+      const { width, height } = display.bounds ?? display.workArea;
+      const primaryLabel = display.id === primary.id ? '（当前主屏）' : '';
+      return { value: String(display.id), label: `${name} · ${width} × ${height}${primaryLabel}` };
+    }),
+  };
+}
+
+function pushCalendarDisplays() {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) return;
+  const status = calendarDisplayStatus();
+  mainWindow.webContents.send('calendar:displays-changed', status);
+  utilityWindows.get('settings')?.webContents.send('calendar:displays-changed', status);
+}
+
+function recoverCalendarBounds(targetWorkArea) {
+  const current = mainWindow.getBounds();
+  const workArea = targetWorkArea ?? preferredCalendarDisplay().workArea;
+  const next = placeCalendar(current, workArea, Boolean(targetWorkArea));
+  if (next === current || (next.x === current.x && next.y === current.y
+    && next.width === current.width && next.height === current.height)) return;
+  adjustment = null;
+  const minWidth = Math.min(MIN_CALENDAR_WIDTH, next.width);
+  const minHeight = Math.min(MIN_CALENDAR_HEIGHT, next.height);
+  const [oldMinWidth, oldMinHeight] = mainWindow.getMinimumSize();
+  if (oldMinWidth !== minWidth || oldMinHeight !== minHeight) mainWindow.setMinimumSize(minWidth, minHeight);
+  mainWindow.setBounds(next, false);
+}
+
+function onDisplayLayoutChanged() {
+  clearTimeout(displayChangeTimer);
+  displayChangeTimer = setTimeout(() => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (calendarRequested && (mainWindow.isMinimized() || !mainWindow.isVisible())) {
+      presentWindow(false);
+    } else {
+      recoverCalendarBounds();
+      updateDesktopOrder();
+    }
+    pushCalendarDisplays();
+  }, 200);
+}
+
 function saveWindowBounds() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  const { x, y, width, height } = mainWindow.getBounds();
-  fs.writeFile(windowBoundsPath(), JSON.stringify({ x, y, width, height }), 'utf8').catch(() => {});
+  const bounds = mainWindow.getNormalBounds();
+  const saved = JSON.stringify({ ...bounds, display: calendarDisplayPreference });
+  const file = windowBoundsPath();
+  windowBoundsWrites = windowBoundsWrites
+    .then(async () => {
+      await fs.writeFile(file + '.tmp', saved, 'utf8');
+      await fs.rename(file + '.tmp', file);
+    })
+    .catch(error => console.warn('Unable to save calendar window position:', error));
+  return windowBoundsWrites;
 }
 
-function putWindowAtDesktopBottom() {
-  if (process.platform !== 'win32' || !mainWindow || mainWindow.isDestroyed()) return;
-  const handle = mainWindow.getNativeWindowHandle().readBigUInt64LE(0).toString();
-  const command = `
-    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class DesktopWindow {
-      [DllImport("user32.dll", SetLastError = true)]
-      public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-    }';
-    [DesktopWindow]::SetWindowPos([IntPtr]::new([int64]'${handle}'), [IntPtr]::new(1), 0, 0, 0, 0, 0x0013) | Out-Null
-  `;
-  const child = spawn('powershell.exe', [
-    '-NoProfile',
-    '-NonInteractive',
-    '-Command',
-    command,
-  ], { windowsHide: true });
-  let stderr = '';
-  child.stderr.on('data', (data) => { stderr += data.toString(); });
-  child.on('error', (error) => console.error('Unable to position desktop calendar:', error));
-  child.on('close', (code) => {
-    if (code !== 0) console.error('Desktop calendar positioning failed:', stderr || `exit ${code}`);
-  });
+function updateDesktopOrder() {
+  if (process.platform !== 'win32') return;
+
+  const calendar = calendarRequested && mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  // Keep the calendar on the desktop. Sticky notes use the normal Windows stacking order.
+  maintainDesktopOrder(calendar, latestSettings.desktopIconLayer === 'above', calendar ? [calendar] : []);
 }
 
-let attachLogged = false;
-function logDesktop(message) {
-  try {
-    fs.appendFile(path.join(app.getPath('userData'), 'desktop.log'), `${new Date().toISOString()} ${message}\n`, 'utf8').catch(() => {});
-  } catch {
-    // logging is best-effort
-  }
-}
-
-function attachToDesktop(forceShow = false, win = mainWindow) {
-  if (process.platform !== 'win32' || !win || win.isDestroyed()) return;
-  const isMain = win === mainWindow;
-  const handle = win.getNativeWindowHandle().readBigUInt64LE(0).toString();
-  const placeAboveIcons = desktopLayer.raised !== false;
-  const wantVisible = forceShow || win.isVisible();
-  const command = `
-    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; using System.Text; public static class DesktopHost {
-      [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-      public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
-      [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-      public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string win);
-      [DllImport("user32.dll", SetLastError = true)]
-      public static extern IntPtr SetParent(IntPtr hWndChild, IntPtr hWndNewParent);
-      [DllImport("user32.dll", SetLastError = true)]
-      public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-      [DllImport("user32.dll", SetLastError = true)]
-      public static extern IntPtr GetParent(IntPtr hWnd);
-      [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-      public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-      [DllImport("user32.dll", SetLastError = true)]
-      public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
-      [DllImport("user32.dll", SetLastError = true)]
-      public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-      [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-      [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
-      public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-      [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-      public static IntPtr FindDesktopDefView() {
-        IntPtr progman = FindWindow("Progman", null);
-        if (progman != IntPtr.Zero) {
-          IntPtr direct = FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
-          if (direct != IntPtr.Zero) return direct;
-        }
-        IntPtr found = IntPtr.Zero;
-        EnumWindows(delegate(IntPtr h, IntPtr l) {
-          IntPtr d = FindWindowEx(h, IntPtr.Zero, "SHELLDLL_DefView", null);
-          if (d != IntPtr.Zero) { found = d; return false; }
-          return true;
-        }, IntPtr.Zero);
-        return found;
-      }
-    }';
-    $cal = [IntPtr]::new([int64]'${handle}');
-    $progman = [DesktopHost]::FindWindow('Progman', [NullString]::Value);
-    if ($progman -eq [IntPtr]::Zero) { Write-Output 'NO_PROGMAN'; exit 0 }
-    $defView = [DesktopHost]::FindDesktopDefView();
-    $hostWnd = $progman;
-    if ($defView -ne [IntPtr]::Zero) {
-      $defParent = [DesktopHost]::GetParent($defView);
-      if ($defParent -ne [IntPtr]::Zero) { $hostWnd = $defParent }
-    }
-    $currentParent = [DesktopHost]::GetParent($cal);
-    $parentChanged = $currentParent -ne $hostWnd;
-    if ($parentChanged) {
-      if ($currentParent -ne [IntPtr]::Zero) { [DesktopHost]::SetParent($cal, [IntPtr]::Zero) | Out-Null }
-      [DesktopHost]::SetParent($cal, $hostWnd) | Out-Null;
-    }
-    $style = [DesktopHost]::GetWindowLongPtr($cal, -16).ToInt64();
-    $nextStyle = ($style -band (-bnot 0x80000000)) -bor 0x40000000;
-    $styleChanged = $nextStyle -ne $style;
-    if ($styleChanged) {
-      [DesktopHost]::SetWindowLongPtr($cal, -16, [IntPtr]::new($nextStyle)) | Out-Null;
-    }
-    $placeAbove = $${placeAboveIcons ? 'true' : 'false'};
-    $flags = 0x0013;
-    if ($parentChanged -or $styleChanged) { $flags = $flags -bor 0x0020 }
-    if ($placeAbove -or $defView -eq [IntPtr]::Zero) {
-      [DesktopHost]::SetWindowPos($cal, [IntPtr]::new(0), 0, 0, 0, 0, $flags) | Out-Null;
-    } else {
-      [DesktopHost]::SetWindowPos($cal, $defView, 0, 0, 0, 0, $flags) | Out-Null;
-    }
-    if ($${wantVisible ? 'true' : 'false'}) {
-      [DesktopHost]::ShowWindow($cal, 8) | Out-Null;
-    }
-    $parentBuf = [Text.StringBuilder]::new(256);
-    $hostBuf = [Text.StringBuilder]::new(256);
-    $nowParent = [DesktopHost]::GetParent($cal);
-    if ($nowParent -ne [IntPtr]::Zero) { [DesktopHost]::GetClassName($nowParent, $parentBuf, 256) | Out-Null }
-    [DesktopHost]::GetClassName($hostWnd, $hostBuf, 256) | Out-Null;
-    $visible = [DesktopHost]::IsWindowVisible($cal);
-    Write-Output ('ATTACHED:' + $visible + ':' + $parentBuf.ToString() + ':' + $hostBuf.ToString())
-  `;
-  const child = spawn('powershell.exe', [
-    '-NoProfile',
-    '-NonInteractive',
-    '-Command',
-    command,
-  ], { windowsHide: true });
-  let stdout = '';
-  let stderr = '';
-  child.stdout.on('data', (data) => { stdout += data.toString(); });
-  child.stderr.on('data', (data) => { stderr += data.toString(); });
-  child.on('error', (error) => console.error('Unable to attach window to desktop:', error));
-  child.on('close', (code) => {
-    const ok = code === 0 && stdout.includes('ATTACHED');
-    if (isMain && !attachLogged) {
-      attachLogged = true;
-      logDesktop(`${ok ? 'attach' : 'attach-failed'} mode=${latestSettings.desktopIconLayer} wantVisible=${wantVisible} code=${code} out=${stdout.trim()} err=${stderr.trim()}`);
-    }
-    if (!ok) {
-      console.error('Desktop attachment failed:', stderr || stdout || `exit ${code}`);
-      if (isMain) putWindowAtDesktopBottom();
-    }
-  });
-}
-
-const FOCUS_HELPER_SCRIPT = `
-  Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; using System.Text; public static class FocusGrant {
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
-    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint attach, uint attachTo, bool doAttach);
-    [DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr hWnd);
-    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
-    [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-    [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-    [DllImport("user32.dll")] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string win);
-    [DllImport("user32.dll")] public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
-    [DllImport("user32.dll")] public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-    [DllImport("user32.dll")] public static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-    [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetParent(IntPtr hWndChild, IntPtr hWndNewParent);
-    [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr GetParent(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
-    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
-    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-    public static IntPtr FindDesktopDefView() {
-      IntPtr progman = FindWindow("Progman", null);
-      if (progman != IntPtr.Zero) {
-        IntPtr direct = FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
-        if (direct != IntPtr.Zero) return direct;
-      }
-      IntPtr found = IntPtr.Zero;
-      EnumWindows(delegate(IntPtr h, IntPtr l) {
-        IntPtr d = FindWindowEx(h, IntPtr.Zero, "SHELLDLL_DefView", null);
-        if (d != IntPtr.Zero) { found = d; return false; }
-        return true;
-      }, IntPtr.Zero);
-      return found;
-    }
-  }';
-  function Get-DesktopDefView {
-    return [FocusGrant]::FindDesktopDefView()
-  }
-  function Get-DesktopIconWindows {
-    $defView = Get-DesktopDefView;
-    if ($defView -eq [IntPtr]::Zero) { return @() }
-    $listView = [FocusGrant]::FindWindowEx($defView, [IntPtr]::Zero, 'SysListView32', [NullString]::Value);
-    return @($defView, $listView) | Where-Object { $_ -ne [IntPtr]::Zero }
-  }
-  function Set-DesktopIconStyles([bool]$wantThrough, [bool]$wantBleed) {
-    foreach ($h in (Get-DesktopIconWindows)) {
-      $exStyle = [FocusGrant]::GetWindowLongPtr($h, -20).ToInt64();
-      $nextEx = if ($wantThrough) { $exStyle -bor 0x20 } else { $exStyle -band (-bnot 0x20) };
-      if ($nextEx -ne $exStyle) {
-        [FocusGrant]::SetWindowLongPtr($h, -20, [IntPtr]$nextEx) | Out-Null;
-        [FocusGrant]::RedrawWindow($h, [IntPtr]::Zero, [IntPtr]::Zero, 0x185) | Out-Null;
-      }
-      $style = [FocusGrant]::GetWindowLongPtr($h, -16).ToInt64();
-      $nextStyle = if ($wantBleed) { $style -band (-bnot 0x04000000) } else { $style -bor 0x04000000 };
-      if ($nextStyle -ne $style) {
-        [FocusGrant]::SetWindowLongPtr($h, -16, [IntPtr]$nextStyle) | Out-Null;
-        [FocusGrant]::RedrawWindow($h, [IntPtr]::Zero, [IntPtr]::Zero, 0x185) | Out-Null;
-      }
-    }
-  }
-  while ($true) {
-    $line = [Console]::In.ReadLine();
-    if ($null -eq $line) { break }
-    $line = $line.Trim();
-    if ($line -eq 'quit') { break }
-    try {
-      if ($line.StartsWith('focus:')) {
-        $target = [IntPtr]::new([int64]$line.Substring(6));
-        $current = [FocusGrant]::GetCurrentThreadId();
-        $foreground = [FocusGrant]::GetForegroundWindow();
-        $fgPid = 0;
-        $fgThread = 0;
-        if ($foreground -ne [IntPtr]::Zero) { $fgThread = [FocusGrant]::GetWindowThreadProcessId($foreground, [ref]$fgPid) }
-        $targetPid = 0;
-        $targetThread = [FocusGrant]::GetWindowThreadProcessId($target, [ref]$targetPid);
-        if ($fgThread -ne 0 -and $fgThread -ne $current) { [FocusGrant]::AttachThreadInput($current, $fgThread, $true) | Out-Null }
-        if ($targetThread -ne $current -and $targetThread -ne $fgThread) { [FocusGrant]::AttachThreadInput($current, $targetThread, $true) | Out-Null }
-        [FocusGrant]::SetFocus($target) | Out-Null
-        if ($targetThread -ne $current -and $targetThread -ne $fgThread) { [FocusGrant]::AttachThreadInput($current, $targetThread, $false) | Out-Null }
-        if ($fgThread -ne 0 -and $fgThread -ne $current) { [FocusGrant]::AttachThreadInput($current, $fgThread, $false) | Out-Null }
-        Write-Output 'ok'
-      } elseif ($line.StartsWith('fg:')) {
-        $target = [IntPtr]::new([int64]$line.Substring(3));
-        $flag = if ([FocusGrant]::GetForegroundWindow() -eq $target) { '1' } else { '0' }
-        Write-Output ('fg:' + $target.ToString() + ':' + $flag)
-      } elseif ($line.StartsWith('detach:')) {
-        $target = [IntPtr]::new([int64]$line.Substring(7));
-        $parent = [FocusGrant]::GetParent($target);
-        if ($parent -ne [IntPtr]::Zero) {
-          $rect = New-Object FocusGrant+RECT;
-          [FocusGrant]::GetWindowRect($target, [ref]$rect) | Out-Null;
-          [FocusGrant]::SetParent($target, [IntPtr]::Zero) | Out-Null;
-          $style = [FocusGrant]::GetWindowLongPtr($target, -16).ToInt64();
-          $nextStyle = ($style -band (-bnot 0x40000000)) -bor 0x80000000;
-          [FocusGrant]::SetWindowLongPtr($target, -16, [IntPtr]::new($nextStyle)) | Out-Null;
-          [FocusGrant]::ShowWindow($target, 5) | Out-Null;
-          [FocusGrant]::SetWindowPos($target, [IntPtr]::Zero, $rect.Left, $rect.Top, ($rect.Right - $rect.Left), ($rect.Bottom - $rect.Top), 0x0030) | Out-Null;
-        }
-        $current = [FocusGrant]::GetCurrentThreadId();
-        $foreground = [FocusGrant]::GetForegroundWindow();
-        $fgPid = 0;
-        $fgThread = 0;
-        if ($foreground -ne [IntPtr]::Zero) { $fgThread = [FocusGrant]::GetWindowThreadProcessId($foreground, [ref]$fgPid) }
-        $targetPid = 0;
-        $targetThread = [FocusGrant]::GetWindowThreadProcessId($target, [ref]$targetPid);
-        if ($fgThread -ne 0 -and $fgThread -ne $current) { [FocusGrant]::AttachThreadInput($current, $fgThread, $true) | Out-Null }
-        if ($targetThread -ne $current -and $targetThread -ne $fgThread) { [FocusGrant]::AttachThreadInput($current, $targetThread, $true) | Out-Null }
-        [FocusGrant]::SetForegroundWindow($target) | Out-Null;
-        [FocusGrant]::BringWindowToTop($target) | Out-Null;
-        [FocusGrant]::SetFocus($target) | Out-Null;
-        if ($targetThread -ne $current -and $targetThread -ne $fgThread) { [FocusGrant]::AttachThreadInput($current, $targetThread, $false) | Out-Null }
-        if ($fgThread -ne 0 -and $fgThread -ne $current) { [FocusGrant]::AttachThreadInput($current, $fgThread, $false) | Out-Null }
-        Write-Output ('detached:' + ([FocusGrant]::GetForegroundWindow() -eq $target))
-      } elseif ($line.StartsWith('raise:')) {
-        $target = [IntPtr]::new([int64]$line.Substring(6));
-        [FocusGrant]::SetWindowPos($target, [IntPtr]::Zero, 0, 0, 0, 0, 0x0013) | Out-Null
-        Write-Output 'ok'
-      } elseif ($line.StartsWith('lower:')) {
-        $target = [IntPtr]::new([int64]$line.Substring(6));
-        $defView = Get-DesktopDefView;
-        if ($defView -eq [IntPtr]::Zero) { Write-Output 'nodefview' } else {
-          [FocusGrant]::SetWindowPos($target, $defView, 0, 0, 0, 0, 0x0013) | Out-Null
-          Write-Output 'ok'
-        }
-      } elseif ($line.StartsWith('styles:')) {
-        $parts = $line.Substring(7).Split(':');
-        Set-DesktopIconStyles ($parts[0] -eq '1') ($parts.Length -gt 1 -and $parts[1] -eq '1');
-        Write-Output 'ok'
-      } elseif ($line.StartsWith('hide:')) {
-        $target = [IntPtr]::new([int64]$line.Substring(5));
-        [FocusGrant]::ShowWindow($target, 0) | Out-Null
-        Write-Output 'ok'
-      }
-    } catch {
-      Write-Output ('err:' + $_.Exception.Message)
-    }
-  }
-  try { Set-DesktopIconStyles $false $false } catch {}
-`;
-
-function ensureFocusHelper() {
-  if (process.platform !== 'win32') return null;
-  if (focusHelper && focusHelper.exitCode === null && !focusHelper.killed) return focusHelper;
-  const child = spawn('powershell.exe', [
-    '-NoProfile',
-    '-NonInteractive',
-    '-Command',
-    FOCUS_HELPER_SCRIPT,
-  ], { windowsHide: true });
-  let stderr = '';
-  child.stdin.on('error', () => {});
-  child.stdout.on('data', (data) => {
-    helperBuffer += data.toString();
-    let index;
-    while ((index = helperBuffer.indexOf('\n')) >= 0) {
-      const line = helperBuffer.slice(0, index).trim();
-      helperBuffer = helperBuffer.slice(index + 1);
-      if (line.startsWith('fg:')) {
-        const [, handle, flag] = line.split(':');
-        const waiter = foregroundWaiters.get(handle);
-        if (waiter) {
-          foregroundWaiters.delete(handle);
-          waiter(flag === '1');
-        }
-      } else if (line.startsWith('err:')) {
-        logDesktop(`focus helper error ${line.slice(4)}`);
-      }
-    }
-  });
-  child.stderr.on('data', (data) => { stderr += data.toString(); });
-  child.on('error', (error) => console.error('Unable to start focus helper:', error));
-  child.on('close', (code) => {
-    if (code !== 0 && code !== null && stderr) console.error('Focus helper stopped:', stderr);
-    if (focusHelper === child) focusHelper = null;
-  });
-  focusHelper = child;
-  return child;
-}
-
-function grantOsFocus(win = mainWindow) {
-  if (process.platform !== 'win32' || !win || win.isDestroyed()) return;
-  const helper = ensureFocusHelper();
-  if (!helper || helper.stdin.destroyed) return;
-  const handle = win.getNativeWindowHandle().readBigUInt64LE(0).toString();
-  try {
-    helper.stdin.write(`focus:${handle}\n`);
-  } catch {
-    focusHelper = null;
-  }
-}
-
-function sendDesktopCommand(command, win = mainWindow) {
-  if (process.platform !== 'win32' || !win || win.isDestroyed()) return;
-  const helper = ensureFocusHelper();
-  if (!helper || helper.stdin.destroyed) return;
-  const handle = win.getNativeWindowHandle().readBigUInt64LE(0).toString();
-  try {
-    helper.stdin.write(`${command}:${handle}\n`);
-  } catch {
-    focusHelper = null;
-  }
-}
-
-function getLiftState(win) {
-  if (!win) return null;
-  let state = liftStates.get(win.id);
-  if (!state) {
-    state = { detached: false, at: 0, watch: null, probe: false };
-    liftStates.set(win.id, state);
-  }
-  return state;
-}
-
-// IME composition needs a real foreground top-level window; a WS_CHILD parented to
-// Progman never receives an input context, so lift the window out of the desktop
-// while the user is typing and embed it again once another window takes focus.
-function isWindowForeground(win) {
-  return new Promise((resolve) => {
-    if (process.platform !== 'win32' || !win || win.isDestroyed()) {
-      resolve(true);
-      return;
-    }
-    const helper = ensureFocusHelper();
-    if (!helper || helper.stdin.destroyed) {
-      resolve(true);
-      return;
-    }
-    const handle = win.getNativeWindowHandle().readBigUInt64LE(0).toString();
-    const previous = foregroundWaiters.get(handle);
-    if (previous) {
-      foregroundWaiters.delete(handle);
-      previous(true);
-    }
-    let settled = false;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      if (foregroundWaiters.get(handle) === finish) foregroundWaiters.delete(handle);
-      resolve(value);
-    };
-    foregroundWaiters.set(handle, finish);
-    try {
-      helper.stdin.write(`fg:${handle}\n`);
-    } catch {
-      focusHelper = null;
-      finish(true);
-      return;
-    }
-    setTimeout(() => finish(true), 900);
-  });
-}
-
-function stopDetachedWatch(win) {
-  const state = win ? getLiftState(win) : null;
-  if (state?.watch) clearInterval(state.watch);
-  if (state) state.watch = null;
-}
-
-function startDetachedWatch(win) {
-  const state = getLiftState(win);
-  if (!state || state.watch) return;
-  state.watch = setInterval(async () => {
-    if (!state.detached || !win || win.isDestroyed()) {
-      stopDetachedWatch(win);
-      return;
-    }
-    if (state.probe || contextMenuOpen || Date.now() - state.at < 1200) return;
-    state.probe = true;
-    const foreground = await isWindowForeground(win);
-    state.probe = false;
-    if (foreground || !state.detached || win.isDestroyed()) return;
-    state.detached = false;
-    stopDetachedWatch(win);
-    logDesktop(`reattach after focus loss win=${win.id}`);
-    attachToDesktop(win.isVisible(), win);
-    if (win === mainWindow) updateDesktopLayer();
-  }, 800);
-}
-
-function liftWindowForInput(win = mainWindow) {
-  if (process.platform !== 'win32' || !win || win.isDestroyed()) return false;
-  const state = getLiftState(win);
-  if (!state.detached) {
-    state.detached = true;
-    state.at = Date.now();
-    const helper = ensureFocusHelper();
-    const handle = win.getNativeWindowHandle().readBigUInt64LE(0).toString();
-    if (helper && !helper.stdin.destroyed) {
-      try {
-        helper.stdin.write(`detach:${handle}\n`);
-      } catch {
-        focusHelper = null;
-      }
-    }
-    logDesktop(`lift for input hwnd=${handle} win=${win.id}`);
-  }
-  startDetachedWatch(win);
-  if (!win.isVisible()) win.show();
+function focusWindow(win = mainWindow) {
+  if (!win || win.isDestroyed()) return false;
   win.focus();
   win.webContents.focus();
-  grantOsFocus(win);
-  return state.detached;
+  return win.isFocused();
 }
 
-function desktopWindows() {
-  const windows = [];
-  if (mainWindow && !mainWindow.isDestroyed()) windows.push(mainWindow);
-  noteWindows.forEach((win) => {
-    if (win && !win.isDestroyed()) windows.push(win);
-  });
-  return windows;
-}
-
-function setDesktopLayer(raised) {
-  if (desktopLayer.raised === raised) return;
-  desktopLayer.raised = raised;
-  desktopWindows().forEach((win) => {
-    if (win.isVisible()) sendDesktopCommand(raised ? 'raise' : 'lower', win);
-  });
-}
-
-function setDesktopStyles(through, bleed, force = false) {
-  if (!force && desktopLayer.styleThrough === through && desktopLayer.styleBleed === bleed) return;
-  desktopLayer.styleThrough = through;
-  desktopLayer.styleBleed = bleed;
-  if (process.platform !== 'win32') return;
-  const helper = ensureFocusHelper();
-  if (!helper || helper.stdin.destroyed) {
-    desktopLayer.styleThrough = null;
-    desktopLayer.styleBleed = null;
-    return;
-  }
-  try {
-    helper.stdin.write(`styles:${through ? 1 : 0}:${bleed ? 1 : 0}\n`);
-  } catch {
-    focusHelper = null;
-    desktopLayer.styleThrough = null;
-    desktopLayer.styleBleed = null;
-  }
-}
-
-function updateDesktopLayer() {
-  if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) {
-    setDesktopStyles(false, false);
-    return;
-  }
-  if (getLiftState(mainWindow)?.detached || desktopWindows().some((win) => getLiftState(win)?.detached)) {
-    setDesktopStyles(false, false);
-    return;
-  }
-  desktopLayer.ticks = (desktopLayer.ticks + 1) % 50;
-  const force = desktopLayer.ticks === 0;
-  const point = screen.getCursorScreenPoint();
-  const containsPoint = (win) => {
-    if (!win || win.isDestroyed() || !win.isVisible()) return false;
-    const bounds = win.getBounds();
-    return point.x >= bounds.x && point.x < bounds.x + bounds.width && point.y >= bounds.y && point.y < bounds.y + bounds.height;
-  };
-  const inside = desktopWindows().some(containsPoint);
-  if (latestSettings.desktopIconLayer === 'above') {
-    desktopLayer.summon = false;
-    setDesktopLayer(interactionHold);
-    setDesktopStyles(!interactionHold && inside, false, force);
-    return;
-  }
-  if (latestSettings.desktopIconLayer === 'below') {
-    setDesktopLayer(true);
-    setDesktopStyles(false, true, force);
-    return;
-  }
-  setDesktopStyles(false, false, force);
-  if (inside) desktopLayer.summon = false;
-  setDesktopLayer(Boolean(adjustment) || desktopLayer.summon || inside);
-}
-
-function startDesktopLayerWatch() {
-  if (process.platform !== 'win32' || desktopLayer.timer) return;
-  desktopLayer.timer = setInterval(updateDesktopLayer, 60);
-}
-
-function presentWindow(focus = true) {
-  if (!mainWindow) return;
-  const state = getLiftState(mainWindow);
-  state.detached = false;
-  stopDetachedWatch(mainWindow);
+function presentWindow(focus = true, targetWorkArea) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  calendarRequested = true;
   if (mainWindow.isMinimized()) mainWindow.restore();
-  if (focus) mainWindow.show();
-  else mainWindow.showInactive();
-  desktopLayer.summon = true;
-  desktopLayer.raised = latestSettings.desktopIconLayer === 'above' ? false : latestSettings.desktopIconLayer === 'below' ? true : null;
-  if (focus && !isQuitting) {
-    mainWindow.focus();
-    mainWindow.webContents.focus();
-    grantOsFocus();
+  recoverCalendarBounds(targetWorkArea);
+  if (focus) {
+    mainWindow.show();
+    focusWindow();
+  } else {
+    mainWindow.showInactive();
   }
-  attachToDesktop(true);
-  updateDesktopLayer();
   notesSuppressed = false;
   showOpenNoteWindows();
+  updateDesktopOrder();
 }
 
 function showWindow() {
   presentWindow(true);
 }
 
+function showCalendarOnCurrentDisplay() {
+  const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  calendarDisplayPreference = display.id === screen.getPrimaryDisplay().id ? 'primary' : String(display.id);
+  presentWindow(true, display.workArea);
+  saveWindowBounds();
+  pushCalendarDisplays();
+}
+
 function minimizeWindow() {
   adjustment = null;
-  desktopLayer.summon = false;
-  const state = getLiftState(mainWindow);
-  state.detached = false;
-  stopDetachedWatch(mainWindow);
-  setDesktopStyles(false, false);
-  mainWindow?.setResizable(false);
+  calendarRequested = false;
   mainWindow?.hide();
-  sendDesktopCommand('hide');
   notesSuppressed = true;
+  noteToFocus = null;
   hideAllNoteWindows();
+  updateDesktopOrder();
 }
 
 function toggleWindow() {
-  if (!mainWindow) return;
-  const focused = mainWindow.isFocused() || mainWindow.webContents.isFocused();
-  if (mainWindow.isMinimized() || !mainWindow.isVisible() || !focused) showWindow();
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!calendarRequested || !mainWindow.isVisible() || mainWindow.isMinimized()
+    || !calendarIsReachable(mainWindow.getBounds(), preferredCalendarDisplay().workArea)) showWindow();
   else minimizeWindow();
 }
 
@@ -683,7 +271,8 @@ function readNoteBoundsCache() {
       const height = Number.isFinite(value.height)
         ? Math.min(NOTES_MAX_HEIGHT, Math.max(NOTES_MIN_HEIGHT, Math.round(value.height)))
         : 220;
-      noteBoundsCache[id] = { x: Math.round(value.x), y: Math.round(value.y), height };
+      const width = Number.isFinite(value.width) ? Math.min(NOTES_MAX_WIDTH, Math.max(NOTES_MIN_WIDTH, Math.round(value.width))) : NOTES_WIDTH;
+      noteBoundsCache[id] = { x: Math.round(value.x), y: Math.round(value.y), width, height, pinned: value.pinned === true };
     });
   } catch {
     // Missing or legacy bounds fall back to default placement.
@@ -693,15 +282,18 @@ function readNoteBoundsCache() {
 
 function persistNoteBounds() {
   if (!noteBoundsCache) return;
-  fs.mkdir(path.dirname(notesBoundsPath()), { recursive: true })
-    .then(() => fs.writeFile(notesBoundsPath(), JSON.stringify({ notes: noteBoundsCache }), 'utf8'))
-    .catch(() => {});
+  const target = notesBoundsPath();
+  const snapshot = JSON.stringify({ notes: noteBoundsCache });
+  noteBoundsWrites = noteBoundsWrites.then(async () => {
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, snapshot, 'utf8');
+  }).catch(error => console.warn('Unable to save note window preferences:', error));
 }
 
 function saveNoteBounds(id, win = noteWindows.get(id)) {
   if (!id || !win || win.isDestroyed()) return;
-  const { x, y, height } = win.getBounds();
-  readNoteBoundsCache()[id] = { x: Math.round(x), y: Math.round(y), height: Math.round(height) };
+  const { x, y, width, height } = win.getNormalBounds();
+  readNoteBoundsCache()[id] = { x, y, width, height, pinned: win.isAlwaysOnTop() };
   persistNoteBounds();
 }
 
@@ -738,7 +330,9 @@ function pushNoteState(id) {
   const win = noteWindows.get(id);
   const note = noteById(id);
   if (!win || win.isDestroyed() || win.webContents.isDestroyed() || win.webContents.isLoading() || !note || !notesSync.appearance) return;
-  win.webContents.send('note:state', { note, appearance: notesSync.appearance });
+  const title = note.text.split(/\r?\n/).find(line => line.trim())?.trim().slice(0, 48) || (note.images?.length ? '图片便签' : '便签');
+  if (win.getTitle() !== title) win.setTitle(title);
+  win.webContents.send('note:state', { note, appearance: notesSync.appearance, pinned: win.isAlwaysOnTop() });
 }
 
 function pushAllNoteStates() {
@@ -750,8 +344,15 @@ function showNoteWindow(id) {
   const note = noteById(id);
   if (!win || win.isDestroyed() || !note || note.open !== true || notesSuppressed) return;
   if (win.webContents.isLoading()) return;
-  if (!win.isVisible()) win.showInactive();
-  attachToDesktop(true, win);
+  if (noteToFocus === id) {
+    noteToFocus = null;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.moveTop();
+    focusWindow(win);
+  } else if (!win.isVisible()) {
+    win.showInactive();
+  }
 }
 
 function showOpenNoteWindows() {
@@ -761,14 +362,8 @@ function showOpenNoteWindows() {
 function hideNoteWindow(id) {
   const win = noteWindows.get(id);
   if (!win || win.isDestroyed()) return;
-  const state = getLiftState(win);
-  state.detached = false;
-  stopDetachedWatch(win);
   saveNoteBounds(id, win);
-  if (win.isVisible()) {
-    sendDesktopCommand('hide', win);
-    win.hide();
-  }
+  win.hide();
 }
 
 function hideAllNoteWindows() {
@@ -776,15 +371,12 @@ function hideAllNoteWindows() {
 }
 
 function destroyNoteWindow(id) {
-  if (noteDrag && noteDrag.id === id) endNoteDrag();
   const win = noteWindows.get(id);
   if (!win || win.isDestroyed()) {
     noteWindows.delete(id);
     return;
   }
   saveNoteBounds(id, win);
-  stopDetachedWatch(win);
-  liftStates.delete(win.id);
   closingNoteIds.add(id);
   try {
     win.destroy();
@@ -800,7 +392,7 @@ function ensureNoteWindow(id) {
   if (!noteById(id)) return null;
   const saved = readNoteBoundsCache()[id];
   const bounds = clampNoteBounds(saved
-    ? { x: saved.x, y: saved.y, width: NOTES_WIDTH, height: saved.height }
+    ? { x: saved.x, y: saved.y, width: saved.width, height: saved.height }
     : defaultNoteBounds());
   const win = new BrowserWindow({
     width: bounds.width,
@@ -811,11 +403,11 @@ function ensureNoteWindow(id) {
     frame: false,
     icon: iconPath(),
     backgroundColor: '#00000000',
-    alwaysOnTop: false,
-    skipTaskbar: true,
+    alwaysOnTop: saved?.pinned === true,
+    skipTaskbar: !latestSettings.showNotesOnTaskbar,
     hasShadow: false,
     resizable: false,
-    minimizable: false,
+    minimizable: true,
     maximizable: false,
     fullscreenable: false,
     show: false,
@@ -826,7 +418,6 @@ function ensureNoteWindow(id) {
       sandbox: true,
     },
   });
-  const windowId = win.id;
   noteWindows.set(id, win);
   if (process.env.VITE_DEV_SERVER_URL) {
     const url = new URL(process.env.VITE_DEV_SERVER_URL);
@@ -836,13 +427,22 @@ function ensureNoteWindow(id) {
   } else {
     win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), { query: { view: 'note', id } });
   }
-  win.webContents.on('context-menu', (_event, params) => showEditContextMenu(win, params));
   win.webContents.on('did-finish-load', () => {
     pushNoteState(id);
     showNoteWindow(id);
   });
   win.webContents.on('render-process-gone', () => {
     if (!isQuitting && !win.isDestroyed()) win.webContents.reload();
+  });
+  let saveMovedPosition;
+  win.on('move', () => {
+    clearTimeout(saveMovedPosition);
+    saveMovedPosition = setTimeout(() => saveNoteBounds(id, win), 180);
+  });
+  win.on('minimize', sendNotePreviews);
+  win.on('restore', sendNotePreviews);
+  win.on('blur', () => {
+    if (noteDrag?.id === id) endNoteDrag();
   });
   win.on('close', (event) => {
     if (isQuitting || closingNoteIds.has(id)) return;
@@ -853,8 +453,9 @@ function ensureNoteWindow(id) {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('notes:open-changed', id, false);
   });
   win.on('closed', () => {
+    clearTimeout(saveMovedPosition);
     noteWindows.delete(id);
-    liftStates.delete(windowId);
+    if (noteDrag?.id === id) endNoteDrag();
   });
   return win;
 }
@@ -880,66 +481,49 @@ function syncNoteWindows() {
   pushAllNoteStates();
 }
 
-function startNoteDrag(id) {
+function startNoteDrag(id, grabX, grabY, resize) {
+  if (!Number.isFinite(grabX) || !Number.isFinite(grabY)) return;
   const win = noteWindows.get(id);
   if (!win || win.isDestroyed()) return;
-  if (noteDrag) clearInterval(noteDrag.timer);
+  endNoteDrag();
   noteDrag = {
     id,
-    cursor: screen.getCursorScreenPoint(),
-    bounds: win.getBounds(),
-    startedAt: Date.now(),
-    timer: setInterval(updateNoteDrag, 16),
+    origin: win.getBounds(),
+    grabX,
+    grabY,
+    resize: resize === true,
   };
-  sendDesktopCommand('raise', win);
 }
 
-function updateNoteDrag() {
-  if (!noteDrag) return;
-  const win = noteWindows.get(noteDrag.id);
-  if (!win || win.isDestroyed() || Date.now() - noteDrag.startedAt > 20_000) {
-    endNoteDrag();
+function moveNote(win) {
+  const pointer = screen.getCursorScreenPoint();
+  const { origin, grabX, grabY, resize } = noteDrag;
+  if (resize) {
+    const area = screen.getDisplayMatching(origin).workArea;
+    const maxWidth = Math.max(NOTES_MIN_WIDTH, Math.min(NOTES_MAX_WIDTH, area.x + area.width - origin.x));
+    const maxHeight = Math.max(NOTES_MIN_HEIGHT, Math.min(NOTES_MAX_HEIGHT, area.y + area.height - origin.y));
+    const width = Math.min(maxWidth, Math.max(NOTES_MIN_WIDTH, Math.round(origin.width + pointer.x - origin.x - grabX)));
+    const height = Math.min(maxHeight, Math.max(NOTES_MIN_HEIGHT, Math.round(origin.height + pointer.y - origin.y - grabY)));
+    const current = win.getBounds();
+    if (current.width !== width || current.height !== height) win.setBounds({ ...origin, width, height });
     return;
   }
-  const cursor = screen.getCursorScreenPoint();
-  const next = clampNoteBounds({
-    x: noteDrag.bounds.x + cursor.x - noteDrag.cursor.x,
-    y: noteDrag.bounds.y + cursor.y - noteDrag.cursor.y,
-    width: noteDrag.bounds.width,
-    height: noteDrag.bounds.height,
-  });
-  const current = win.getBounds();
-  if (next.x !== current.x || next.y !== current.y) win.setBounds(next);
+  const next = clampNoteBounds({ ...origin, x: pointer.x - grabX, y: pointer.y - grabY });
+  const [x, y] = win.getPosition();
+  if (x === next.x && y === next.y) return;
+  const position = { x: next.x, y: next.y };
+  if (process.platform === 'win32' && moveNoteWindow(win, screen.dipToScreenPoint(position))) return;
+  win.setPosition(next.x, next.y);
 }
 
 function endNoteDrag() {
-  if (!noteDrag) return;
-  clearInterval(noteDrag.timer);
-  saveNoteBounds(noteDrag.id);
+  const drag = noteDrag;
+  if (!drag) return;
   noteDrag = null;
+  saveNoteBounds(drag.id);
 }
 
-function resizeNoteWindow(id, height) {
-  const win = noteWindows.get(id);
-  if (!win || win.isDestroyed()) return;
-  const numeric = Number(height);
-  if (!Number.isFinite(numeric)) return;
-  const current = win.getBounds();
-  const display = screen.getDisplayNearestPoint({
-    x: Math.round(current.x + current.width / 2),
-    y: Math.round(current.y + current.height / 2),
-  });
-  const area = display.workArea;
-  const maxHeight = Math.max(NOTES_MIN_HEIGHT, Math.min(NOTES_MAX_HEIGHT, area.height - 8));
-  const nextHeight = Math.min(maxHeight, Math.max(NOTES_MIN_HEIGHT, Math.round(numeric)));
-  let y = current.y;
-  if (y + nextHeight > area.y + area.height - 4) y = Math.max(area.y + 4, area.y + area.height - nextHeight - 4);
-  if (current.height !== nextHeight || current.y !== y) {
-    win.setBounds({ x: current.x, y, width: current.width, height: nextHeight });
-  }
-}
-
-function showEditContextMenu(win, params) {
+function showEditContextMenu(win, params, extraActions = [], actionsFirst = false) {
   const editFlags = params.editFlags || {};
   const template = [];
   if (params.isEditable) {
@@ -959,17 +543,16 @@ function showEditContextMenu(win, params) {
       { type: 'separator' },
       { label: '全选', role: 'selectAll' },
     );
-  } else {
+  } else if (!extraActions.length) {
     return;
   }
-  liftWindowForInput(win);
+  if (extraActions.length) {
+    if (!template.length) template.push(...extraActions);
+    else if (actionsFirst) template.unshift(...extraActions, { type: 'separator' });
+    else template.push({ type: 'separator' }, ...extraActions);
+  }
+  focusWindow(win);
   const menu = Menu.buildFromTemplate(template);
-  contextMenuOpen = true;
-  menu.once('menu-will-close', () => {
-    contextMenuOpen = false;
-    const state = getLiftState(win);
-    if (state.detached) startDetachedWatch(win);
-  });
   menu.popup({ window: win, x: Math.round(params.x), y: Math.round(params.y) });
 }
 
@@ -977,8 +560,9 @@ function registerShortcuts() {
   globalShortcut.unregisterAll();
   const shortcuts = [
     [latestSettings.showHideShortcut, toggleWindow],
+    [latestSettings.quickCaptureShortcut, () => utilityWindows.open('quick')],
     [latestSettings.toggleContentShortcut, () => sendMenuAction('toggle-content')],
-    [latestSettings.toggleNotesShortcut, () => sendMenuAction('toggle-notes')],
+    [latestSettings.toggleNotesShortcut, revealNotes],
     [latestSettings.completeTaskShortcut, () => sendMenuAction('complete-selected')],
   ];
   const registered = new Set();
@@ -999,9 +583,11 @@ async function applyIntegrationSettings() {
     latestSettings.proxyEnabled,
     latestSettings.proxyServer,
     latestSettings.showHideShortcut,
+    latestSettings.quickCaptureShortcut,
     latestSettings.toggleContentShortcut,
     latestSettings.toggleNotesShortcut,
     latestSettings.completeTaskShortcut,
+    latestSettings.showNotesOnTaskbar,
   ]);
   if (signature === integrationSignature) return;
   integrationSignature = signature;
@@ -1017,6 +603,7 @@ async function applyIntegrationSettings() {
     console.warn('Unable to apply proxy settings:', error);
   }
   registerShortcuts();
+  refreshNoteTaskbar();
 }
 
 function compareVersions(left, right) {
@@ -1055,15 +642,39 @@ async function checkForUpdatesInBackground() {
   }
 }
 
+async function repairDesktopFromSettings() {
+  const status = await repairDesktopInput();
+  const messages = {
+    enabled: 'Windows 桌面当前已启用鼠标输入。',
+    restored: '已恢复 Windows 桌面的鼠标输入。',
+    busy: '桌面有一个系统弹窗。请先关闭它，再尝试修复。',
+    unavailable: '暂时无法修复桌面输入。',
+  };
+  return messages[status] ?? messages.unavailable;
+}
+
+function refreshNoteTaskbar() {
+  const enabled = Boolean(latestSettings.showNotesOnTaskbar);
+  const list = utilityWindows.get('notes');
+  if (list) list.setSkipTaskbar(!enabled);
+  noteWindows.forEach(win => { if (!win.isDestroyed()) win.setSkipTaskbar(!enabled); });
+}
+
+function revealNotes() {
+  utilityWindows.open('notes', { skipTaskbar: !latestSettings.showNotesOnTaskbar });
+}
+
 function updateTrayMenu() {
   if (!tray) return;
   const menu = Menu.buildFromTemplate([
     { label: '显示 / 隐藏日历', click: toggleWindow },
+    { label: '将日历移到当前屏幕', click: showCalendarOnCurrentDisplay },
     { label: '新建日程', accelerator: 'Control+N', click: () => sendMenuAction('new-task') },
+    { label: '快速记一条', click: () => utilityWindows.open('quick') },
     { label: '新建便签', click: () => postMenuAction('note:new') },
     { type: 'separator' },
-    { label: '上一月', click: () => sendMenuAction('previous-month') },
-    { label: '下一月', click: () => sendMenuAction('next-month') },
+    { label: '上一页', click: () => sendMenuAction('previous-month') },
+    { label: '下一页', click: () => sendMenuAction('next-month') },
     { label: '回到今天', click: () => sendMenuAction('today') },
     {
       label: '显示日程',
@@ -1095,18 +706,15 @@ function createTray() {
 }
 
 function createWindow() {
-  const workArea = screen.getPrimaryDisplay().workArea;
-  const savedBounds = loadWindowBounds(workArea);
-  const width = savedBounds ? savedBounds.width : Math.min(1180, workArea.width - 64);
-  const height = savedBounds ? savedBounds.height : Math.min(760, workArea.height - 64);
+  const saved = loadWindowBounds();
+  const { workArea } = preferredCalendarDisplay();
+  const bounds = placeCalendar(saved, workArea);
 
   mainWindow = new BrowserWindow({
-    width,
-    height,
-    minWidth: 760,
-    minHeight: 520,
-    x: savedBounds ? savedBounds.x : workArea.x + Math.floor((workArea.width - width) / 2),
-    y: savedBounds ? savedBounds.y : workArea.y + Math.floor((workArea.height - height) / 2),
+    minimizable: false,
+    ...bounds,
+    minWidth: Math.min(MIN_CALENDAR_WIDTH, bounds.width),
+    minHeight: Math.min(MIN_CALENDAR_HEIGHT, bounds.height),
     transparent: true,
     frame: false,
     icon: iconPath(),
@@ -1125,6 +733,7 @@ function createWindow() {
       sandbox: true,
     },
   });
+  mainWindow.webContents.on('did-start-loading', () => { workspaceReady = false; });
 
   if (process.env.VITE_DEV_SERVER_URL) {
     mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
@@ -1133,10 +742,12 @@ function createWindow() {
   }
 
   mainWindow.once('ready-to-show', () => presentWindow(false));
-  mainWindow.on('minimize', minimizeWindow);
+  mainWindow.on('focus', updateDesktopOrder);
+  mainWindow.on('blur', updateDesktopOrder);
   mainWindow.on('close', saveWindowBounds);
   mainWindow.webContents.on('context-menu', (_event, params) => showEditContextMenu(mainWindow, params));
   mainWindow.webContents.on('render-process-gone', () => {
+    nutstore.cancelPendingPull();
     if (!isQuitting && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.reload();
   });
   mainWindow.webContents.on('did-fail-load', (_event, code) => {
@@ -1148,7 +759,8 @@ function createWindow() {
   });
   mainWindow.on('closed', () => {
     adjustment = null;
-    desktopLayer.raised = null;
+    calendarRequested = false;
+    workspaceReady = false;
     mainWindow = null;
     if (!isQuitting) setTimeout(createWindow, 800);
   });
@@ -1176,19 +788,15 @@ if (!hasSingleInstanceLock) {
   app.whenReady().then(async () => {
     nutstore.init({ userDataPath: app.getPath('userData') });
     await restoreSavedSettings();
+    if (process.platform === 'win32') app.setAppUserModelId('com.floatingagenda.desktop');
     createWindow();
     createTray();
-    setTimeout(ensureFocusHelper, 1500);
-    startDesktopLayerWatch();
+    screen.on('display-added', onDisplayLayoutChanged);
+    screen.on('display-removed', onDisplayLayoutChanged);
+    screen.on('display-metrics-changed', onDisplayLayoutChanged);
+    desktopOrderTimer = setInterval(updateDesktopOrder, 250);
     await applyIntegrationSettings();
     if (latestSettings.autoCheckUpdates) void checkForUpdatesInBackground();
-    setInterval(() => {
-      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !getLiftState(mainWindow)?.detached) attachToDesktop();
-      noteWindows.forEach((win, id) => {
-        const note = noteById(id);
-        if (note?.open === true && win.isVisible() && !win.isDestroyed() && !getLiftState(win)?.detached) attachToDesktop(false, win);
-      });
-    }, 30_000);
     setInterval(() => {
       if (latestSettings.autoCheckUpdates) void checkForUpdatesInBackground();
     }, 12 * 60 * 60 * 1000);
@@ -1201,24 +809,43 @@ if (!hasSingleInstanceLock) {
 
   app.on('will-quit', () => {
     globalShortcut.unregisterAll();
-    if (desktopLayer.timer) clearInterval(desktopLayer.timer);
-    desktopLayer.timer = null;
+    clearInterval(desktopOrderTimer);
+    clearTimeout(displayChangeTimer);
+    stopDesktopOrder();
     endNoteDrag();
     saveAllNoteBounds();
-    if (focusHelper) {
-      try {
-        focusHelper.stdin.write('styles:0:0\n');
-        focusHelper.stdin.end();
-      } catch {
-        focusHelper.kill();
-      }
-      focusHelper = null;
-    }
   });
   app.on('window-all-closed', () => {
     if (isQuitting) app.quit();
   });
 }
+
+const themeFile = () => path.join(app.getPath('userData'), 'theme-image.jpg');
+const themeDataUrl = (bytes) => 'data:image/jpeg;base64,' + bytes.toString('base64');
+
+ipcMain.handle('theme:load', async (event) => {
+  if (event.sender !== mainWindow?.webContents && event.sender !== utilityWindows.get('settings')?.webContents) return null;
+  try {
+    const bytes = await fs.readFile(themeFile());
+    return bytes.length <= 5 * 1024 * 1024 ? themeDataUrl(bytes) : null;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+});
+
+ipcMain.handle('theme:save', async (event, bytes) => {
+  if ((event.sender !== mainWindow?.webContents && event.sender !== utilityWindows.get('settings')?.webContents) || !(bytes instanceof Uint8Array)
+      || bytes.length < 4 || bytes.length > 5 * 1024 * 1024 || bytes[0] !== 255 || bytes[1] !== 216) {
+    throw new Error('无法保存主题图片');
+  }
+  const content = Buffer.from(bytes);
+  const target = themeFile();
+  const temp = target + '.tmp';
+  await fs.writeFile(temp, content);
+  await fs.rename(temp, target);
+  return themeDataUrl(content);
+});
 
 ipcMain.handle('state:load', async () => {
   try {
@@ -1235,12 +862,39 @@ ipcMain.handle('state:save', async (_event, state) => {
   }
   latestSettings = { ...latestSettings, ...state.settings };
   updateTrayMenu();
+  updateDesktopOrder();
+  await persistState(state);
   await applyIntegrationSettings();
-  await fs.mkdir(path.dirname(statePath()), { recursive: true });
-  await fs.writeFile(statePath(), JSON.stringify(state, null, 2), 'utf8');
 });
 
+function persistState(state) {
+  const target = statePath();
+  const temp = `${target}.tmp`;
+  const snapshot = JSON.stringify(state, null, 2);
+  const write = stateWrites.then(async () => {
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(temp, snapshot, 'utf8');
+    await fs.rename(temp, target);
+  });
+  stateWrites = write.catch(() => {});
+  return write;
+}
+
 ipcMain.handle('window:minimize', minimizeWindow);
+ipcMain.handle('quick:open', event => {
+  if (event.sender === mainWindow?.webContents) utilityWindows.open('quick');
+});
+ipcMain.handle('drawing:open', event => {
+  if (event.sender === mainWindow?.webContents) utilityWindows.open('drawing');
+});
+ipcMain.on('workspace:ready', event => {
+  if (event.sender !== mainWindow?.webContents) return;
+  workspaceReady = true;
+  deliverWorkspaceRequests();
+});
+ipcMain.on('workspace:saved', (event, requestId, saved) => {
+  if (event.sender === mainWindow?.webContents) workspaceRequests.get(requestId)?.finish(saved === true);
+});
 
 ipcMain.on('notes:sync', (_event, payload) => {
   if (!payload || typeof payload !== 'object') return;
@@ -1249,30 +903,119 @@ ipcMain.on('notes:sync', (_event, payload) => {
     appearance: payload.appearance && typeof payload.appearance === 'object' ? payload.appearance : null,
   };
   syncNoteWindows();
+  sendNotePreviews();
 });
 
-ipcMain.on('note:ready', (_event, id) => {
-  pushNoteState(id);
+ipcMain.handle('note:ready', (event, id) => {
+  const win = noteWindows.get(id);
+  const note = noteById(id);
+  if (!win || win.isDestroyed() || win.webContents !== event.sender || !note || !notesSync.appearance) return null;
   showNoteWindow(id);
+  return { note, appearance: notesSync.appearance, pinned: win.isAlwaysOnTop() };
 });
 
-ipcMain.on('note:change', (_event, message) => {
+ipcMain.on('note:toggle-pin', (event, id) => {
+  const win = noteWindows.get(id);
+  if (!win || win.isDestroyed() || win.webContents !== event.sender) return;
+  win.setAlwaysOnTop(!win.isAlwaysOnTop());
+  saveNoteBounds(id, win);
+  pushNoteState(id);
+});
+
+registerScreenColorPicker(sender =>
+  sender === mainWindow?.webContents || ['settings', 'drawing'].some(view => sender === utilityWindows.get(view)?.webContents)
+  || [...noteWindows.values()].some(win => sender === win.webContents));
+
+ipcMain.handle('note:import-tasks', async (event, id, requestId, drafts) => {
+  const win = noteWindows.get(id);
+  if (!win || win.isDestroyed() || win.webContents !== event.sender || !noteById(id)
+    || typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(requestId)
+    || !Array.isArray(drafts) || !drafts.length || drafts.length > 100) throw new Error('无法添加日程');
+  const items = drafts.map(draft => {
+    if (!draft || typeof draft.title !== 'string' || !draft.title.trim() || draft.title.length > 2000
+      || typeof draft.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(draft.date)
+      || typeof draft.time !== 'string' || (draft.endTime !== undefined && typeof draft.endTime !== 'string')) throw new Error('日程格式无效');
+    return { title: draft.title.trim(), date: draft.date, time: draft.time, endTime: draft.endTime, repeat: 'none' };
+  });
+  await persistWorkspaceItem({ kind: 'note-tasks', id: requestId, drafts: items });
+});
+
+ipcMain.on('note:change', (event, message) => {
   if (!message || typeof message !== 'object') return;
   const id = typeof message.id === 'string' ? message.id : '';
   const note = noteById(id);
-  if (!note) return;
+  if (!note || noteWindows.get(id)?.webContents !== event.sender) return;
   const patch = message.patch && typeof message.patch === 'object' ? message.patch : {};
   const next = { ...note };
-  if (typeof patch.text === 'string') next.text = patch.text;
+  if (typeof patch.text === 'string') {
+    next.text = patch.text;
+    next.richText = typeof patch.richText === 'string' ? patch.richText : undefined;
+  }
   if (typeof patch.completed === 'boolean') next.completed = patch.completed;
+  if (typeof patch.backgroundColor === 'string' && /^(?:#[0-9a-f]{6})?$/i.test(patch.backgroundColor)) next.backgroundColor = patch.backgroundColor || undefined;
+  const removedImageIds = Array.isArray(patch.removedImageIds)
+    ? (note.images ?? []).filter(image => patch.removedImageIds.includes(image.id)).map(image => image.id) : [];
+  if (removedImageIds.length) next.images = note.images.filter(image => !removedImageIds.includes(image.id));
   const index = notesSync.notes.indexOf(note);
   if (index >= 0) notesSync.notes[index] = next;
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('notes:patch', { id, patch: { text: next.text, completed: next.completed } });
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('notes:patch', {
+    id, patch: { text: next.text, richText: next.richText, completed: next.completed, backgroundColor: next.backgroundColor, removedImageIds },
+  });
 });
 
-ipcMain.on('note:close', (_event, id) => {
+ipcMain.handle('note:insert-image', async (event, id, imageId) => {
+  const win = noteWindows.get(id);
+  if (!win || win.isDestroyed() || win.webContents !== event.sender || !noteById(id)
+    || typeof imageId !== 'string' || !/^[a-f0-9-]{36}$/i.test(imageId)) return false;
+  const result = await dialog.showOpenDialog(win, {
+    title: '插入便签图片', properties: ['openFile'],
+    filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
+  });
+  if (result.canceled || !result.filePaths[0]) return false;
+  const file = result.filePaths[0];
+  if ((await fs.stat(file)).size > 24 * 1024 * 1024) throw new Error('图片太大');
+  let picture = nativeImage.createFromBuffer(await fs.readFile(file));
+  if (picture.isEmpty()) throw new Error('无法读取图片');
+  const { width, height } = picture.getSize();
+  if (Math.max(width, height) > 1050) picture = picture.resize(width >= height ? { width: 1050 } : { height: 1050 });
+  const image = 'data:image/png;base64,' + picture.toPNG().toString('base64');
+  await persistWorkspaceItem({ kind: 'image-note', id: imageId, image, targetNoteId: id });
+  return true;
+});
+
+ipcMain.on('task:menu', (event, payload) => {
+  if (event.sender !== mainWindow?.webContents || !payload) return;
+  const { id, x, y, editing, completed, hasSelection } = payload;
+  if (editing !== true || typeof id !== 'string' || !id || !Number.isFinite(x) || !Number.isFinite(y)) return;
+  showEditContextMenu(mainWindow, { x, y, isEditable: editing === true, editFlags: { canCut: hasSelection, canCopy: hasSelection } }, [{
+    label: completed ? '取消完成' : '完成当前任务',
+    click: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('task:menu-complete', { id, editing: editing === true, completed: !completed });
+    },
+  }], true);
+});
+
+ipcMain.on('note:format-menu', (event, payload) => {
+  const { id, x, y, hasSelection } = payload ?? {};
+  const win = noteWindows.get(id);
+  if (!win || win.isDestroyed() || win.webContents !== event.sender || !Number.isFinite(x) || !Number.isFinite(y)) return;
+  const send = (format) => {
+    if (!win.isDestroyed()) win.webContents.send('note:format', format);
+  };
+  showEditContextMenu(win, { isEditable: true, x, y, editFlags: { canCut: hasSelection, canCopy: hasSelection } }, [
+    { label: '插入勾选框', click: () => send({ type: 'checkbox' }) },
+  ]);
+});
+
+ipcMain.on('note:close', (event, id) => {
   const note = noteById(id);
-  if (!note) return;
+  const win = noteWindows.get(id);
+  if (!note || !win || win.isDestroyed() || event.sender !== win.webContents) return;
+  if (latestSettings.showNotesOnTaskbar) {
+    saveNoteBounds(id, win);
+    win.minimize();
+    return;
+  }
   note.open = false;
   destroyNoteWindow(id);
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('notes:open-changed', id, false);
@@ -1292,52 +1035,126 @@ ipcMain.on('note:new', () => {
 });
 
 ipcMain.on('note:focus', (_event, id) => {
-  const win = noteWindows.get(id);
-  if (!win || win.isDestroyed()) return;
+  if (typeof id !== 'string') return;
+  noteToFocus = id;
   notesSuppressed = false;
   showNoteWindow(id);
-  if (win.isVisible()) liftWindowForInput(win);
 });
 
-ipcMain.on('note:drag-start', (_event, id) => startNoteDrag(id));
-ipcMain.on('note:drag-move', (_event, id) => {
-  if (noteDrag?.id === id) updateNoteDrag();
-});
-ipcMain.on('note:drag-end', (_event, id) => {
-  if (noteDrag?.id === id) endNoteDrag();
-});
-ipcMain.on('note:resize', (_event, id, height) => resizeNoteWindow(id, height));
+function notePreviews() {
+  return notesSync.notes.map(note => ({ id: note.id, text: note.text.slice(0, 600), image: note.images?.[0]?.src,
+    createdAt: note.createdAt, open: note.open === true && !noteWindows.get(note.id)?.isMinimized() }));
+}
 
-ipcMain.handle('desktop:interactive', (_event, active) => {
-  interactionHold = active === true;
-  updateDesktopLayer();
-});
+function sendNotePreviews() {
+  const list = utilityWindows.get('notes');
+  if (list && !list.isDestroyed() && !list.webContents.isLoading() && !list.isMinimized()) list.webContents.send('note-list:changed', notePreviews());
+}
 
-ipcMain.handle('desktop:begin-input', (event) => {
-  const win = BrowserWindow.fromWebContents(event.sender);
-  return liftWindowForInput(win && !win.isDestroyed() ? win : mainWindow);
+ipcMain.on('note-list:open', event => {
+  if (event.sender === mainWindow?.webContents || [...noteWindows.values()].some(win => win.webContents === event.sender)) revealNotes();
 });
-
-ipcMain.handle('window:focus', (event) => {
-  const win = BrowserWindow.fromWebContents(event.sender);
-  const target = win && !win.isDestroyed() ? win : mainWindow;
-  if (!target || target.isDestroyed()) return false;
-  if (!target.isVisible()) target.show();
-  target.focus();
-  target.webContents.focus();
-  grantOsFocus(target);
-  return target.isFocused();
+ipcMain.handle('note-list:get', event => event.sender === utilityWindows.get('notes')?.webContents ? notePreviews() : []);
+ipcMain.on('note-list:choose', (event, id) => {
+  if (event.sender !== utilityWindows.get('notes')?.webContents) return;
+  const note = noteById(id);
+  if (!note) return;
+  note.open = true;
+  notesSuppressed = false;
+  noteToFocus = id;
+  ensureNoteWindow(id);
+  showNoteWindow(id);
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('notes:open-changed', id, true);
 });
 
-ipcMain.handle('window:adjust-mode', (_event, enabled) => {
+let settingsSnapshot = null;
+let settingsRequestId = 0;
+const pendingSettings = new Map();
+ipcMain.on('settings:open', (event, category) => {
+  if (event.sender !== mainWindow?.webContents) return;
+  if (settingsSnapshot) settingsSnapshot = { ...settingsSnapshot, category };
+  const existing = utilityWindows.get('settings');
+  const win = utilityWindows.open('settings');
+  if (!existing) win.once('closed', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('settings:closed');
+  });
+});
+ipcMain.on('settings:publish', (event, snapshot) => {
+  if (event.sender !== mainWindow?.webContents) return;
+  settingsSnapshot = snapshot;
+  const win = utilityWindows.get('settings');
+  if (win && !win.isDestroyed() && !win.webContents.isLoading()) win.webContents.send('settings:changed', snapshot);
+});
+ipcMain.handle('settings:get', event => event.sender === utilityWindows.get('settings')?.webContents ? settingsSnapshot : null);
+ipcMain.on('settings:close', event => {
+  const win = utilityWindows.get('settings');
+  if (event.sender === win?.webContents) win.close();
+});
+ipcMain.on('settings:command', (event, command) => {
+  if (event.sender !== utilityWindows.get('settings')?.webContents || !mainWindow || mainWindow.isDestroyed() || command?.type === 'apply-sync') return;
+  mainWindow.webContents.send('settings:command', command);
+});
+ipcMain.handle('settings:apply-sync', (event, result, expected) => {
+  if (event.sender !== utilityWindows.get('settings')?.webContents || !mainWindow || mainWindow.isDestroyed()) throw new Error('无法访问日历');
+  const id = ++settingsRequestId;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { pendingSettings.delete(id); reject(new Error('同步超时')); }, 15000);
+    pendingSettings.set(id, response => {
+      clearTimeout(timer);
+      if (response) resolve(response); else reject(new Error('同步未能完成'));
+    });
+    mainWindow.webContents.send('settings:command', { type: 'apply-sync', requestId: id, result, expected });
+  });
+});
+ipcMain.on('settings:finish-sync', (event, id, result) => {
+  if (event.sender !== mainWindow?.webContents) return;
+  pendingSettings.get(id)?.(result);
+  pendingSettings.delete(id);
+});
+
+ipcMain.on('note:drag-start', (event, id, x, y, resize) => {
+  if (noteWindows.get(id)?.webContents === event.sender) startNoteDrag(id, x, y, resize);
+});
+ipcMain.on('note:drag-move', (event, id) => {
+  const win = noteWindows.get(id);
+  if (noteDrag?.id === id && win?.webContents === event.sender) moveNote(win);
+});
+ipcMain.on('note:drag-end', (event, id) => {
+  if (noteDrag?.id === id && noteWindows.get(id)?.webContents === event.sender) endNoteDrag();
+});
+
+ipcMain.handle('calendar:focus-input', (event) => {
+  if (event.sender !== mainWindow?.webContents || !mainWindow.isVisible()) return;
+  if (!mainWindow.isFocused() || !event.sender.isFocused()) focusWindow();
+  updateDesktopOrder();
+});
+
+ipcMain.handle('calendar:get-displays', () => calendarDisplayStatus());
+ipcMain.handle('calendar:set-display', async (event, preference) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return calendarDisplayStatus();
+  if (preference !== 'primary' && !screen.getAllDisplays().some(display => String(display.id) === preference)) {
+    return calendarDisplayStatus();
+  }
+  calendarDisplayPreference = preference;
+  recoverCalendarBounds(preferredCalendarDisplay().workArea);
+  updateDesktopOrder();
+  await saveWindowBounds();
+  return calendarDisplayStatus();
+});
+
+ipcMain.handle('window:adjust-mode', () => {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   adjustment = null;
-  mainWindow.setResizable(enabled === true);
+  updateDesktopOrder();
+});
+
+ipcMain.handle('desktop:repair-input', (event) => {
+  if ((event.sender === mainWindow?.webContents || event.sender === utilityWindows.get('settings')?.webContents) && process.platform === 'win32') return repairDesktopFromSettings();
+  return '暂时无法修复桌面输入。';
 });
 
 ipcMain.handle('window:adjust-start', (_event, mode, resizeEdges) => {
   if (!mainWindow || mainWindow.isDestroyed() || (mode !== 'move' && mode !== 'resize')) return;
-  mainWindow.setResizable(true);
   const cursor = screen.getCursorScreenPoint();
   adjustment = {
     mode,
@@ -1370,20 +1187,24 @@ ipcMain.handle('window:adjust-update', () => {
       mainWindow.setBounds({ x, y, width: bounds.width, height: bounds.height }, false);
     }
   } else {
-    const [minWidth, minHeight] = mainWindow.getMinimumSize();
     const { bounds, resizeEdges } = adjustment;
-    const width = Math.round(Math.max(minWidth, bounds.width + (resizeEdges.includes('e') ? dx : resizeEdges.includes('w') ? -dx : 0)));
-    const height = Math.round(Math.max(minHeight, bounds.height + (resizeEdges.includes('s') ? dy : resizeEdges.includes('n') ? -dy : 0)));
-    const x = Math.round(resizeEdges.includes('w') ? bounds.x + bounds.width - width : bounds.x);
-    const y = Math.round(resizeEdges.includes('n') ? bounds.y + bounds.height - height : bounds.y);
+    const next = resizeCalendar(bounds, resizeEdges, dx, dy, workArea);
+    const { x, y, width, height } = next;
     const current = mainWindow.getBounds();
     if (width !== current.width || height !== current.height || x !== current.x || y !== current.y) {
-      mainWindow.setBounds({ x, y, width, height }, false);
+      mainWindow.setBounds(next, false);
     }
   }
 });
 
 ipcMain.handle('window:adjust-stop', () => {
+  if (adjustment?.mode === 'move' && mainWindow && !mainWindow.isDestroyed()) {
+    const display = screen.getDisplayMatching(mainWindow.getBounds());
+    if (display.id !== preferredCalendarDisplay().id) {
+      calendarDisplayPreference = display.id === screen.getPrimaryDisplay().id ? 'primary' : String(display.id);
+      pushCalendarDisplays();
+    }
+  }
   adjustment = null;
   saveWindowBounds();
 });
@@ -1396,4 +1217,16 @@ ipcMain.handle('sync:status', () => nutstore.getStatus());
 ipcMain.handle('sync:connect', (_event, payload) => nutstore.connect(payload && typeof payload === 'object' ? payload : {}));
 ipcMain.handle('sync:disconnect', () => nutstore.disconnect());
 ipcMain.handle('sync:auto', (_event, enabled) => nutstore.setAutoSync(enabled === true));
+ipcMain.handle('sync:interval', (_event, intervalMinutes) => nutstore.setSyncInterval(intervalMinutes));
 ipcMain.handle('sync:now', (_event, state, options) => nutstore.syncNow(state, options && typeof options === 'object' ? options : {}));
+
+ipcMain.handle('sync:finish-pull', async (_event, id, state) => {
+  if (!nutstore.hasPendingPull(id)) return nutstore.getStatus();
+  try {
+    if (state) await persistState(state);
+    return nutstore.finishPull(id, Boolean(state));
+  } catch (error) {
+    nutstore.finishPull(id, false);
+    throw error;
+  }
+});
